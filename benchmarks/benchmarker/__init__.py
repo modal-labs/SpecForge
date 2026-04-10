@@ -9,6 +9,7 @@ from .math500 import Math500Benchmarker
 from .mmlu import MMLUBenchmarker
 from .mmstar import MMStarBenchmarker
 from .mtbench import MTBenchBenchmarker
+from .olmocrbench import OlmOCRBenchmarker
 from .registry import BENCHMARKS
 from .simpleqa import SimpleQABenchmarker
 
@@ -21,6 +22,7 @@ __all__ = [
     "Math500Benchmarker",
     "MTBenchBenchmarker",
     "MMStarBenchmarker",
+    "OlmOCRBenchmarker",
     "GPQABenchmarker",
     "FinanceQABenchmarker",
     "MMLUBenchmarker",
