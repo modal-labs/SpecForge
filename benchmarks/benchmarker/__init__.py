@@ -10,6 +10,7 @@ from .mmlu import MMLUBenchmarker
 from .mmstar import MMStarBenchmarker
 from .mtbench import MTBenchBenchmarker
 from .olmocrbench import OlmOCRBenchmarker
+from .olmocrmix import OlmOCRMixBenchmarker
 from .registry import BENCHMARKS
 from .simpleqa import SimpleQABenchmarker
 
@@ -23,6 +24,7 @@ __all__ = [
     "MTBenchBenchmarker",
     "MMStarBenchmarker",
     "OlmOCRBenchmarker",
+    "OlmOCRMixBenchmarker",
     "GPQABenchmarker",
     "FinanceQABenchmarker",
     "MMLUBenchmarker",
