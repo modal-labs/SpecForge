@@ -405,6 +405,10 @@ def safe_conversations_generator(file_path):
                     else:
                         result["tools"] = []
 
+                # Preserve 'image' field if present (for VLM datasets)
+                if "image" in row:
+                    result["image"] = row["image"]
+
                 yield result
 
             except Exception as e:
