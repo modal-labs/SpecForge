@@ -159,6 +159,44 @@ def apply_multimodal_rotary_pos_emb(q, k, cos, sin, mrope_section, unsqueeze_dim
     return q_embed, k_embed
 
 
+def _apply_interleaved_mrope(freqs, mrope_section):
+    """Interleave per-axis T/H/W freqs into one tensor, preserving frequency continuity.
+
+    Args:
+        freqs: shape (3, bs, seq, rotary_dim // 2). freqs[0]=T, freqs[1]=H, freqs[2]=W.
+        mrope_section: list[int] of length 3 summing to rotary_dim // 2.
+    Returns:
+        shape (bs, seq, rotary_dim // 2) with layout [T H W T H W ... ].
+    """
+    freqs_t = freqs[0].clone()
+    freqs_t[..., 1 : mrope_section[1] * 3 : 3] = freqs[
+        1, ..., 1 : mrope_section[1] * 3 : 3
+    ]
+    freqs_t[..., 2 : mrope_section[2] * 3 : 3] = freqs[
+        2, ..., 2 : mrope_section[2] * 3 : 3
+    ]
+    return freqs_t
+
+
+def apply_partial_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
+    """Apply RoPE to the first `cos.shape[-1]` dims of q/k; pass through the rest.
+
+    Used by Qwen3.5 where `partial_rotary_factor < 1.0` means only a prefix of
+    each head is rotated.
+    """
+    cos = cos.unsqueeze(unsqueeze_dim)
+    sin = sin.unsqueeze(unsqueeze_dim)
+    rotary_dim = cos.shape[-1]
+    q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
+    k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
+    q_embed = (q_rot * cos) + (rotate_half(q_rot) * sin)
+    k_embed = (k_rot * cos) + (rotate_half(k_rot) * sin)
+    return (
+        torch.cat([q_embed, q_pass], dim=-1),
+        torch.cat([k_embed, k_pass], dim=-1),
+    )
+
+
 def prepare_decoder_attention_mask(
     attention_mask, input_shape, inputs_embeds, past_key_values_length
 ):
@@ -398,6 +436,68 @@ class LlamaMutiRotaryEmbedding(LlamaRotaryEmbedding):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
+class LlamaQwen35MRotaryEmbedding(LlamaRotaryEmbedding):
+    """Qwen3.5 interleaved MRoPE with partial rotary factor.
+
+    Two differences from LlamaMutiRotaryEmbedding:
+    (1) Rotary applies to only the first `int(dim * partial_rotary_factor)`
+        dims of each head; the rest pass through unchanged.
+    (2) The three per-axis (T/H/W) freq tensors are interleaved inside
+        `forward` into a single `(bs, seq, rotary_dim // 2)` tensor, rather
+        than stacked and split chunkwise at the attention site.
+    """
+
+    def __init__(
+        self,
+        dim,
+        max_position_embeddings=2048,
+        base=10000,
+        device=None,
+        partial_rotary_factor=1.0,
+        mrope_section=None,
+        scaling_factor=1.0,
+    ):
+        self.rotary_dim = int(dim * partial_rotary_factor)
+        self.mrope_section = mrope_section
+        # Pass rotary_dim (not full dim) so inv_freq covers only the rotated range.
+        super().__init__(
+            self.rotary_dim,
+            max_position_embeddings=max_position_embeddings,
+            base=base,
+            device=device,
+        )
+        self.scaling_factor = scaling_factor
+
+    def forward(self, x, position_ids):
+        # Expand inv_freq to shape (3, ...) for the T/H/W axes of position_ids.
+        inv_freq_expanded = (
+            self.inv_freq[None, None, :, None]
+            .float()
+            .expand(3, position_ids.shape[1], -1, 1)
+        )
+        position_ids_expanded = position_ids[
+            :, :, None, :
+        ].float()  # shape (3, bs, 1, positions)
+
+        device_type = (
+            x.device.type
+            if isinstance(x.device.type, str) and x.device.type != "mps"
+            else "cpu"
+        )
+        with torch.autocast(device_type=device_type, enabled=False):  # Force float32
+            freqs = (
+                inv_freq_expanded.float() @ position_ids_expanded.float()
+            ).transpose(2, 3)  # (3, bs, seq, rotary_dim // 2)
+            freqs = _apply_interleaved_mrope(
+                freqs, self.mrope_section
+            )  # (bs, seq, rotary_dim // 2)
+            emb = torch.cat((freqs, freqs), dim=-1)  # (bs, seq, rotary_dim)
+            cos = emb.cos() * self.scaling_factor
+            sin = emb.sin() * self.scaling_factor
+
+        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+
+
 # Inverse dim formula to find dim based on number of rotations
 def yarn_find_correction_dim(
     num_rotations, dim, base=10000, max_position_embeddings=2048
@@ -597,9 +697,26 @@ class LlamaAttention(nn.Module):
                     orig_max_position=rope_get("original_max_position_embeddings"),
                 )
             elif scaling_type == "mrope":
-                self.rotary_emb = LlamaMutiRotaryEmbedding(
-                    self.head_dim, max_position_embeddings=self.max_position_embeddings
-                )
+                if rope_get("mrope_interleaved", False):
+                    # Qwen3.5: interleaved MRoPE with partial rotary.
+                    self.rotary_emb = LlamaQwen35MRotaryEmbedding(
+                        self.head_dim,
+                        max_position_embeddings=self.max_position_embeddings,
+                        base=getattr(self.config, "rope_theta", 10000),
+                        partial_rotary_factor=rope_get(
+                            "partial_rotary_factor", 1.0
+                        ),
+                        mrope_section=rope_get("mrope_section"),
+                    )
+                else:
+                    # Qwen2.5-VL: chunked MRoPE.
+                    # TODO: thread base=getattr(self.config, "rope_theta", 10000)
+                    # through here too; Qwen2.5-VL has rope_theta=1000000 but
+                    # silently gets the default base=10000. Separate fix.
+                    self.rotary_emb = LlamaMutiRotaryEmbedding(
+                        self.head_dim,
+                        max_position_embeddings=self.max_position_embeddings,
+                    )
             elif scaling_type == "yarn":
                 self.rotary_emb = LlamaYarnRotaryEmbedding(
                     self.head_dim,
@@ -650,7 +767,13 @@ class LlamaAttention(nn.Module):
         ).transpose(1, 2)
 
         if cache_hidden is None:
-            if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
+            if isinstance(self.rotary_emb, LlamaQwen35MRotaryEmbedding):
+                cos, sin = self.rotary_emb(query_states, position_ids)
+                cos, sin = cos.to(query_states.device), sin.to(query_states.device)
+                query_states, key_states = apply_partial_rotary_pos_emb(
+                    query_states, key_states, cos, sin
+                )
+            elif isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
                 cos, sin = self.rotary_emb(query_states, position_ids)
                 cos, sin = cos.to(query_states.device), sin.to(query_states.device)
                 query_states, key_states = apply_multimodal_rotary_pos_emb(
@@ -681,7 +804,13 @@ class LlamaAttention(nn.Module):
 
         else:
             lck = len(cache_hidden[0])
-            if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
+            if isinstance(self.rotary_emb, LlamaQwen35MRotaryEmbedding):
+                cos, sin = self.rotary_emb(query_states, position_ids + lck)
+                cos, sin = cos.to(query_states.device), sin.to(query_states.device)
+                query_states, key_states = apply_partial_rotary_pos_emb(
+                    query_states, key_states, cos, sin
+                )
+            elif isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
                 cos, sin = self.rotary_emb(query_states, position_ids + lck)
                 cos, sin = cos.to(query_states.device), sin.to(query_states.device)
                 query_states, key_states = apply_multimodal_rotary_pos_emb(
@@ -791,7 +920,13 @@ class LlamaFlexAttention(LlamaAttention):
         ).transpose(1, 2)
 
         lck = past_seen_tokens // q_len
-        if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
+        if isinstance(self.rotary_emb, LlamaQwen35MRotaryEmbedding):
+            cos, sin = self.rotary_emb(query_states, position_ids + lck)
+            cos, sin = cos.to(query_states.device), sin.to(query_states.device)
+            query_states, key_states = apply_partial_rotary_pos_emb(
+                query_states, key_states, cos, sin
+            )
+        elif isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
             cos, sin = self.rotary_emb(query_states, position_ids + lck)
             cos, sin = cos.to(query_states.device), sin.to(query_states.device)
             query_states, key_states = apply_multimodal_rotary_pos_emb(
@@ -894,7 +1029,13 @@ class LlamaFlashAttention(LlamaAttention):
         )
 
         lck = 0 if cache_hidden is None else len(cache_hidden[0])
-        if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
+        if isinstance(self.rotary_emb, LlamaQwen35MRotaryEmbedding):
+            cos, sin = self.rotary_emb(query_states, position_ids + lck)
+            cos, sin = cos.to(query_states.device), sin.to(query_states.device)
+            query_states, key_states = apply_partial_rotary_pos_emb(
+                query_states, key_states, cos, sin, unsqueeze_dim=2
+            )
+        elif isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
             cos, sin = self.rotary_emb(query_states, position_ids + lck)
             cos, sin = cos.to(query_states.device), sin.to(query_states.device)
             query_states, key_states = apply_multimodal_rotary_pos_emb(
@@ -984,9 +1125,14 @@ class LlamaUSPFlashAttention(LlamaAttention):
         assert (
             dist.is_initialized()
         ), f"LlamaUSPAttention requires torch.distributed; call init_distributed first."
-        if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
+        if isinstance(
+            self.rotary_emb,
+            (LlamaMutiRotaryEmbedding, LlamaQwen35MRotaryEmbedding),
+        ):
             raise NotImplementedError(
-                f"LlamaMutiRotaryEmbedding is currently not supported for LlamaUSPFlashAttention."
+                "Multimodal rotary embeddings (LlamaMutiRotaryEmbedding, "
+                "LlamaQwen35MRotaryEmbedding) are not supported for "
+                "LlamaUSPFlashAttention."
             )
         self.ring_pg = get_sp_ring_group()
         self.ulysses_pg = get_sp_ulysses_group()

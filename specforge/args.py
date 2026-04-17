@@ -91,6 +91,7 @@ class SGLangBackendArgs:
     sglang_attention_backend: str = "fa3"
     sglang_mem_fraction_static: float = 0.4
     sglang_context_length: int = None
+    sglang_enable_multimodal: bool = None
     sglang_enable_nccl_nvls: bool = False
     sglang_enable_symm_mem: bool = False
     sglang_enable_torch_compile: bool = True
@@ -124,6 +125,13 @@ class SGLangBackendArgs:
             type=int,
             default=None,
             help="The context length of the SGLang backend",
+        )
+        parser.add_argument(
+            "--sglang-enable-multimodal",
+            action="store_true",
+            default=None,
+            help="Explicitly enable multimodal support in the SGLang backend. "
+            "If not set, SGLang auto-detects from model architecture.",
         )
         parser.add_argument(
             "--sglang-enable-nccl-nvls",
@@ -181,6 +189,7 @@ class SGLangBackendArgs:
             sglang_attention_backend=args.sglang_attention_backend,
             sglang_mem_fraction_static=args.sglang_mem_fraction_static,
             sglang_context_length=args.sglang_context_length,
+            sglang_enable_multimodal=args.sglang_enable_multimodal,
             sglang_enable_nccl_nvls=args.sglang_enable_nccl_nvls,
             sglang_enable_symm_mem=args.sglang_enable_symm_mem,
             sglang_enable_torch_compile=args.sglang_enable_torch_compile,
@@ -205,6 +214,7 @@ class SGLangBackendArgs:
             attention_backend=self.sglang_attention_backend,
             mem_fraction_static=self.sglang_mem_fraction_static,
             context_length=self.sglang_context_length,
+            enable_multimodal=self.sglang_enable_multimodal,
             enable_nccl_nvls=self.sglang_enable_nccl_nvls,
             enable_symm_mem=self.sglang_enable_symm_mem,
             enable_torch_compile=self.sglang_enable_torch_compile,
