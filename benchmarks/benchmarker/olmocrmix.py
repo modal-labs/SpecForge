@@ -230,25 +230,21 @@ class OlmOCRMixBenchmarker(Benchmarker):
 
         if not entries:
             raise ValueError(
-                f"No test entries found in {index_path} "
-                f"(subset={self.subset})"
+                f"No test entries found in {index_path} " f"(subset={self.subset})"
             )
 
         # Truncate if num_samples set
         if self.num_samples is not None:
             entries = entries[: self.num_samples]
 
-        # Build questions and labels
+        # Build questions and labels. Trust the index to match the PNG dir
+        # (avoids N FUSE stats; rendered_pngs uses a subdir layout anyway).
         questions: List[Dict[str, Any]] = []
         labels: List[Dict[str, Any]] = []
         png_dir = os.path.join(self.data_dir, "rendered_pngs")
-        skipped = 0
 
         for entry in entries:
             png_path = os.path.join(png_dir, f"{entry['id']}.png")
-            if not os.path.exists(png_path):
-                skipped += 1
-                continue
             questions.append({"image_path": png_path, "question": _OCR_PROMPT})
             labels.append(
                 {
@@ -259,10 +255,7 @@ class OlmOCRMixBenchmarker(Benchmarker):
                 }
             )
 
-        print(
-            f"  Loaded {len(questions)} test pages from olmOCR-mix"
-            + (f" ({skipped} skipped — missing PNGs)" if skipped else "")
-        )
+        print(f"  Loaded {len(questions)} test pages from olmOCR-mix")
         return questions, labels
 
     def create_sgl_function(self):
@@ -272,9 +265,7 @@ class OlmOCRMixBenchmarker(Benchmarker):
             max_tokens=self.get_max_new_tokens(),
         )
 
-    def extract_answer(
-        self, output: str, label: Optional[Any] = None
-    ) -> Optional[str]:
+    def extract_answer(self, output: str, label: Optional[Any] = None) -> Optional[str]:
         return output  # Raw markdown is the prediction
 
     def compute_accuracy(
@@ -305,7 +296,9 @@ class OlmOCRMixBenchmarker(Benchmarker):
 
         # Print per-category results
         print("\n  olmOCR-mix per-category results:")
-        print(f"    {'Category':20s}  {'CER':>8s}  {'WER':>8s}  {'BLEU-4':>8s}  {'Count':>6s}")
+        print(
+            f"    {'Category':20s}  {'CER':>8s}  {'WER':>8s}  {'BLEU-4':>8s}  {'Count':>6s}"
+        )
         print(f"    {'-' * 56}")
 
         for cat in sorted(cat_metrics.keys()):
