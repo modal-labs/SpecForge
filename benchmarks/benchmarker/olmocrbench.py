@@ -56,7 +56,6 @@ def _resolve_data_dir() -> str:
 
 @BENCHMARKS.register("olmocrbench")
 class OlmOCRBenchmarker(Benchmarker):
-
     def __init__(
         self,
         num_samples: Optional[int] = None,
@@ -71,7 +70,7 @@ class OlmOCRBenchmarker(Benchmarker):
         self.test_to_jsonl: Dict[str, str] = {}
         self._math_tests_skipped = 0
 
-    def _load_tests_from_jsonl(self, jsonl_file: str) -> List[BasePDFTest]:
+    def _load_tests_from_jsonl(self, jsonl_file: str) -> List["BasePDFTest"]:
         """Load tests from a JSONL file, skipping math tests and failures."""
         tests = []
         jsonl_basename = os.path.basename(jsonl_file)
@@ -83,7 +82,9 @@ class OlmOCRBenchmarker(Benchmarker):
                 try:
                     data = json.loads(line)
                 except json.JSONDecodeError:
-                    print(f"  Warning: invalid JSON on line {line_num} of {jsonl_basename}")
+                    print(
+                        f"  Warning: invalid JSON on line {line_num} of {jsonl_basename}"
+                    )
                     continue
 
                 # Skip math tests (require KaTeX + playwright, very slow to load)
@@ -99,7 +100,9 @@ class OlmOCRBenchmarker(Benchmarker):
                     if data.get("type") == "math":
                         self._math_tests_skipped += 1
                     else:
-                        print(f"  Warning: skipped test on line {line_num} of {jsonl_basename}: {e}")
+                        print(
+                            f"  Warning: skipped test on line {line_num} of {jsonl_basename}: {e}"
+                        )
         return tests
 
     def _render_page(self, pdf_path: str, page: int, output_path: str):
@@ -118,7 +121,6 @@ class OlmOCRBenchmarker(Benchmarker):
                 "Install with: pip install olmocr[bench]"
             )
 
-        # Find and filter JSONL files
         jsonl_files = sorted(glob.glob(os.path.join(self.data_dir, "*.jsonl")))
         if self.subset:
             jsonl_files = [
@@ -136,8 +138,7 @@ class OlmOCRBenchmarker(Benchmarker):
                 f"(subset={self.subset}, available={available})"
             )
 
-        # Load all tests
-        all_tests: List[BasePDFTest] = []
+        all_tests: List["BasePDFTest"] = []
         for jsonl_file in jsonl_files:
             tests = self._load_tests_from_jsonl(jsonl_file)
             all_tests.extend(tests)
@@ -159,12 +160,10 @@ class OlmOCRBenchmarker(Benchmarker):
                 )
             raise ValueError(msg)
 
-        # Group tests by (pdf, page)
-        page_tests: Dict[Tuple[str, int], List[BasePDFTest]] = defaultdict(list)
+        page_tests: Dict[Tuple[str, int], List["BasePDFTest"]] = defaultdict(list)
         for test in all_tests:
             page_tests[(test.pdf, test.page)].append(test)
 
-        # Add baseline tests for pages that don't have one
         for pdf, page in list(page_tests.keys()):
             if not any(t.type == "baseline" for t in page_tests[(pdf, page)]):
                 baseline = BaselineTest(
@@ -176,11 +175,9 @@ class OlmOCRBenchmarker(Benchmarker):
                 page_tests[(pdf, page)].append(baseline)
                 self.test_to_jsonl[baseline.id] = "baseline"
 
-
         unique_pages = sorted(page_tests.keys())
         if self.num_samples is not None:
             unique_pages = unique_pages[: self.num_samples]
-
 
         prerendered_dir = os.path.join(self.data_dir, "rendered_pngs")
         if os.path.isdir(prerendered_dir):
@@ -191,7 +188,6 @@ class OlmOCRBenchmarker(Benchmarker):
             os.makedirs(self.cache_dir, exist_ok=True)
             self._owns_cache = True
 
-
         questions: List[Dict[str, Any]] = []
         labels: List[Dict[str, Any]] = []
         pdf_dir = os.path.join(self.data_dir, "pdfs")
@@ -201,7 +197,6 @@ class OlmOCRBenchmarker(Benchmarker):
             pdf_stem = os.path.splitext(pdf)[0]
             png_filename = f"{pdf_stem}_pg{page}.png"
             png_path = os.path.join(self.cache_dir, png_filename)
-
 
             if not os.path.exists(png_path):
                 pdf_path = os.path.join(pdf_dir, pdf)
@@ -216,19 +211,12 @@ class OlmOCRBenchmarker(Benchmarker):
                     skipped_pages += 1
                     continue
 
-
-            jsonl_sources: Dict[str, List[BasePDFTest]] = defaultdict(list)
-            for test in page_tests[(pdf, page)]:
-                src = self.test_to_jsonl.get(test.id, "baseline")
-                jsonl_sources[src].append(test)
-
             questions.append({"image_path": png_path, "question": _OCR_PROMPT})
             labels.append(
                 {
                     "pdf": pdf,
                     "page": page,
                     "tests": page_tests[(pdf, page)],
-                    "jsonl_sources": dict(jsonl_sources),
                 }
             )
 
@@ -246,9 +234,7 @@ class OlmOCRBenchmarker(Benchmarker):
             max_tokens=self.get_max_new_tokens(),
         )
 
-    def extract_answer(
-        self, output: str, label: Optional[Any] = None
-    ) -> Optional[str]:
+    def extract_answer(self, output: str, label: Optional[Any] = None) -> Optional[str]:
         return output  # Raw markdown is the prediction
 
     def compute_accuracy(
@@ -308,14 +294,18 @@ class OlmOCRBenchmarker(Benchmarker):
             if metrics_list and hasattr(self, "_category_scores"):
                 cat_perf = {
                     cat: BenchmarkMetrics(
-                        latency=0, output_throughput=0, accept_length=0,
+                        latency=0,
+                        output_throughput=0,
+                        accept_length=0,
                         accuracy=score,
                     )
                     for cat, score in self._category_scores.items()
                 }
                 if not self._include_math and self._math_tests_skipped > 0:
                     cat_perf["_math_tests_skipped"] = BenchmarkMetrics(
-                        latency=0, output_throughput=0, accept_length=0,
+                        latency=0,
+                        output_throughput=0,
+                        accept_length=0,
                         accuracy=None,
                         num_questions=self._math_tests_skipped,
                     )

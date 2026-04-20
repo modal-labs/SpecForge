@@ -181,7 +181,9 @@ def _apply_interleaved_mrope(freqs, mrope_section):
 def apply_partial_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     """Apply RoPE to the first `cos.shape[-1]` dims of q/k; pass through the rest.
 
-    Used by Qwen3.5 where `partial_rotary_factor < 1.0` means only a prefix of
+    When `cos.shape[-1] == head_dim` (e.g. Qwen3-VL, which has no
+    `partial_rotary_factor` field so it defaults to 1.0) this is a full-head
+    RoPE. Qwen3.5 sets `partial_rotary_factor < 1.0`, so only a prefix of
     each head is rotated.
     """
     cos = cos.unsqueeze(unsqueeze_dim)
@@ -436,15 +438,19 @@ class LlamaMutiRotaryEmbedding(LlamaRotaryEmbedding):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
-class LlamaQwen35MRotaryEmbedding(LlamaRotaryEmbedding):
-    """Qwen3.5 interleaved MRoPE with partial rotary factor.
+class LlamaInterleavedMRotaryEmbedding(LlamaRotaryEmbedding):
+    """Interleaved MRoPE.
 
-    Two differences from LlamaMutiRotaryEmbedding:
-    (1) Rotary applies to only the first `int(dim * partial_rotary_factor)`
-        dims of each head; the rest pass through unchanged.
-    (2) The three per-axis (T/H/W) freq tensors are interleaved inside
-        `forward` into a single `(bs, seq, rotary_dim // 2)` tensor, rather
-        than stacked and split chunkwise at the attention site.
+    Used by Qwen3.5 and Qwen3-VL. The difference from LlamaMutiRotaryEmbedding
+    (Qwen2.5-VL's chunked MRoPE) is that the three per-axis (T/H/W) freq
+    tensors are interleaved inside `forward` into a single
+    `(bs, seq, rotary_dim // 2)` tensor, rather than stacked and split
+    chunkwise at the attention site.
+
+    Qwen3.5 additionally sets `partial_rotary_factor < 1.0`, so rotary applies
+    only to the first `int(dim * partial_rotary_factor)` dims of each head
+    (the rest pass through unchanged). Qwen3-VL has no such field and defaults
+    to 1.0 (full rotary).
     """
 
     def __init__(
@@ -459,7 +465,6 @@ class LlamaQwen35MRotaryEmbedding(LlamaRotaryEmbedding):
     ):
         self.rotary_dim = int(dim * partial_rotary_factor)
         self.mrope_section = mrope_section
-        # Pass rotary_dim (not full dim) so inv_freq covers only the rotated range.
         super().__init__(
             self.rotary_dim,
             max_position_embeddings=max_position_embeddings,
@@ -537,7 +542,6 @@ def yarn_linear_ramp_mask(min_val, max_val, dim):
 
 
 class LlamaYarnRotaryEmbedding(LlamaRotaryEmbedding):
-
     def __init__(
         self,
         dim,
@@ -697,22 +701,22 @@ class LlamaAttention(nn.Module):
                     orig_max_position=rope_get("original_max_position_embeddings"),
                 )
             elif scaling_type == "mrope":
+                # MRoPE variants:
+                #   Qwen3.5 / Qwen3-VL: interleaved layout
+                #       -> LlamaInterleavedMRotaryEmbedding
+                #       (Qwen3.5 also sets partial_rotary_factor < 1.0;
+                #        Qwen3-VL has no such field and defaults to 1.0.)
+                #   Qwen2.5-VL: chunked layout
+                #       -> LlamaMutiRotaryEmbedding
                 if rope_get("mrope_interleaved", False):
-                    # Qwen3.5: interleaved MRoPE with partial rotary.
-                    self.rotary_emb = LlamaQwen35MRotaryEmbedding(
+                    self.rotary_emb = LlamaInterleavedMRotaryEmbedding(
                         self.head_dim,
                         max_position_embeddings=self.max_position_embeddings,
                         base=getattr(self.config, "rope_theta", 10000),
-                        partial_rotary_factor=rope_get(
-                            "partial_rotary_factor", 1.0
-                        ),
+                        partial_rotary_factor=rope_get("partial_rotary_factor", 1.0),
                         mrope_section=rope_get("mrope_section"),
                     )
                 else:
-                    # Qwen2.5-VL: chunked MRoPE.
-                    # TODO: thread base=getattr(self.config, "rope_theta", 10000)
-                    # through here too; Qwen2.5-VL has rope_theta=1000000 but
-                    # silently gets the default base=10000. Separate fix.
                     self.rotary_emb = LlamaMutiRotaryEmbedding(
                         self.head_dim,
                         max_position_embeddings=self.max_position_embeddings,
@@ -767,7 +771,7 @@ class LlamaAttention(nn.Module):
         ).transpose(1, 2)
 
         if cache_hidden is None:
-            if isinstance(self.rotary_emb, LlamaQwen35MRotaryEmbedding):
+            if isinstance(self.rotary_emb, LlamaInterleavedMRotaryEmbedding):
                 cos, sin = self.rotary_emb(query_states, position_ids)
                 cos, sin = cos.to(query_states.device), sin.to(query_states.device)
                 query_states, key_states = apply_partial_rotary_pos_emb(
@@ -804,7 +808,7 @@ class LlamaAttention(nn.Module):
 
         else:
             lck = len(cache_hidden[0])
-            if isinstance(self.rotary_emb, LlamaQwen35MRotaryEmbedding):
+            if isinstance(self.rotary_emb, LlamaInterleavedMRotaryEmbedding):
                 cos, sin = self.rotary_emb(query_states, position_ids + lck)
                 cos, sin = cos.to(query_states.device), sin.to(query_states.device)
                 query_states, key_states = apply_partial_rotary_pos_emb(
@@ -920,7 +924,7 @@ class LlamaFlexAttention(LlamaAttention):
         ).transpose(1, 2)
 
         lck = past_seen_tokens // q_len
-        if isinstance(self.rotary_emb, LlamaQwen35MRotaryEmbedding):
+        if isinstance(self.rotary_emb, LlamaInterleavedMRotaryEmbedding):
             cos, sin = self.rotary_emb(query_states, position_ids + lck)
             cos, sin = cos.to(query_states.device), sin.to(query_states.device)
             query_states, key_states = apply_partial_rotary_pos_emb(
@@ -1029,7 +1033,7 @@ class LlamaFlashAttention(LlamaAttention):
         )
 
         lck = 0 if cache_hidden is None else len(cache_hidden[0])
-        if isinstance(self.rotary_emb, LlamaQwen35MRotaryEmbedding):
+        if isinstance(self.rotary_emb, LlamaInterleavedMRotaryEmbedding):
             cos, sin = self.rotary_emb(query_states, position_ids + lck)
             cos, sin = cos.to(query_states.device), sin.to(query_states.device)
             query_states, key_states = apply_partial_rotary_pos_emb(
@@ -1066,9 +1070,9 @@ class LlamaFlashAttention(LlamaAttention):
         k0 = cache_k[0]
         v0 = cache_v[0]
 
-        assert (
-            flash_attn_func is not None
-        ), "flash_attn is not installed, please install flash_attn if you want to use the flash attention backend"
+        assert flash_attn_func is not None, (
+            "flash_attn is not installed, please install flash_attn if you want to use the flash attention backend"
+        )
         attn_output, lse, _ = flash_attn_func(
             query_states,
             k0,
@@ -1122,16 +1126,16 @@ class LlamaUSPFlashAttention(LlamaAttention):
 
     def __init__(self, config):
         super().__init__(config)
-        assert (
-            dist.is_initialized()
-        ), f"LlamaUSPAttention requires torch.distributed; call init_distributed first."
+        assert dist.is_initialized(), (
+            f"LlamaUSPAttention requires torch.distributed; call init_distributed first."
+        )
         if isinstance(
             self.rotary_emb,
-            (LlamaMutiRotaryEmbedding, LlamaQwen35MRotaryEmbedding),
+            (LlamaMutiRotaryEmbedding, LlamaInterleavedMRotaryEmbedding),
         ):
             raise NotImplementedError(
                 "Multimodal rotary embeddings (LlamaMutiRotaryEmbedding, "
-                "LlamaQwen35MRotaryEmbedding) are not supported for "
+                "LlamaInterleavedMRotaryEmbedding) are not supported for "
                 "LlamaUSPFlashAttention."
             )
         self.ring_pg = get_sp_ring_group()
@@ -1245,9 +1249,9 @@ class LlamaUSPFlashAttention(LlamaAttention):
         else:
             acc_lse = lse_ring
 
-        assert (
-            acc_lse.shape[1] == current_q_len
-        ), f"LSE seq_len {acc_lse.shape[1]} mismatch with Query seq_len {current_q_len}"
+        assert acc_lse.shape[1] == current_q_len, (
+            f"LSE seq_len {acc_lse.shape[1]} mismatch with Query seq_len {current_q_len}"
+        )
 
         acc_out = out_ring
 
@@ -1457,7 +1461,6 @@ class LlamaDecoderLayer(nn.Module):
 
 
 class LlamaForCausalLMEagle3(Eagle3DraftModel):
-
     config_class = LlamaConfig
 
     def __init__(self, config, quant_config=None, attention_backend="sdpa") -> None:

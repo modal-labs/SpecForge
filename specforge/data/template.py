@@ -58,9 +58,9 @@ class TemplateRegistry:
             template(ChatTemplate): The chat template.
             override(bool): Whether to override the existing template, default to False
         """
-        assert (
-            not override and name not in self.templates
-        ), f"Chat template for the model type {name} has already been registered"
+        assert not override and name not in self.templates, (
+            f"Chat template for the model type {name} has already been registered"
+        )
         self.templates[name] = template
 
     def get(self, name: str) -> ChatTemplate:
@@ -326,15 +326,11 @@ TEMPLATE_REGISTRY.register(
 )
 
 
+# Non-thinking variant: Qwen3.5 auto-injects <think>\n\n</think>\n\n into the
+# assistant header at render time, so bake it into the template.
 TEMPLATE_REGISTRY.register(
     name="qwen3.5-instruct",
     template=ChatTemplate(
-        # Qwen3.5's Jinja injects <think>\n\n</think>\n\n before the last
-        # assistant turn at training render time (via the loop.index0 >
-        # last_query_index branch, even for enable_thinking=False), and the
-        # same sequence prefixes the inference generation prompt. Include it
-        # in the header so the loss mask excludes the scaffolding tokens and
-        # training-sequence context exactly matches inference-prompt context.
         assistant_header="<|im_start|>assistant\n<think>\n\n</think>\n\n",
         user_header="<|im_start|>user\n",
         system_prompt="You are a helpful assistant.",

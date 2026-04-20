@@ -2,11 +2,7 @@
 
 Sweeps Eagle3 speculative decoding configs against a baseline across
 attention_backends x tp_sizes x concurrencies, measuring throughput,
-acceptance length, and (optionally) CER/WER/BLEU on the olmOCR-mix dataset.
-
-Unlike GSM8K (text-only), olmOCR-mix is multimodal (image + text OCR).
-This script uses the SGLang native API (sgl.function + run_batch) for VLM
-inference rather than the raw /generate HTTP endpoint.
+acceptance length, and (optionally) CER/WER/BLEU on olmOCR-mix.
 
 Example usage:
   python bench_eagle3_olmocrmix_sweep.py \
@@ -24,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import time
 from dataclasses import asdict, dataclass
 from typing import Optional
@@ -38,9 +35,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-# ---------------------------------------------------------------------------
-# OCR prompt (same as benchmarker/olmocrmix.py and modal_generate_olmocrmix.py)
-# ---------------------------------------------------------------------------
+from benchmarker.olmocrmix import _bleu4, _cer, _wer
 
 _OCR_PROMPT = (
     "Please provide a natural, plain text representation of the document, "
@@ -48,11 +43,6 @@ _OCR_PROMPT = (
     "expressions, use LaTeX notation with \\( and \\) for inline equations and "
     "\\[ and \\] for display equations. Convert any tables into Markdown format."
 )
-
-
-# ---------------------------------------------------------------------------
-# Helpers (reused from bench_dflash_gsm8k_sweep.py)
-# ---------------------------------------------------------------------------
 
 
 def _parse_int_csv(value: str) -> list[int]:
@@ -65,11 +55,6 @@ def _filter_attention_backends(backends: list[str], *, device_sm: int) -> list[s
     if device_sm < 100:
         backends = [b for b in backends if b not in ("fa4", "trtllm_mha")]
     return backends or ["flashinfer"]
-
-
-# ---------------------------------------------------------------------------
-# Data loading (mirrors benchmarker/olmocrmix.py logic)
-# ---------------------------------------------------------------------------
 
 
 def _resolve_data_dir(data_dir: Optional[str]) -> str:
@@ -101,18 +86,8 @@ def _resolve_data_dir(data_dir: Optional[str]) -> str:
 def _load_pages(
     data_dir: str, split: str, num_samples: int, seed: int = 42
 ) -> tuple[list[dict], list[dict]]:
-    """Load olmOCR-mix pages from page_index.jsonl + rendered PNGs.
-
-    Uses stratified random sampling to preserve the categorical distribution
-    (table / diagram / text-only) of the full split when truncating to
-    num_samples.
-
-    Returns (questions, labels) where:
-      questions: [{"image_path": ..., "question": OCR_PROMPT}, ...]
-      labels:    [{"id": ..., "natural_text": ..., "is_table": ..., "is_diagram": ...}, ...]
-    """
-    import random
-
+    """Load olmOCR-mix pages with stratified sampling across
+    table / diagram / text-only categories."""
     index_path = os.path.join(data_dir, "page_index.jsonl")
     if not os.path.exists(index_path):
         raise FileNotFoundError(
@@ -121,9 +96,6 @@ def _load_pages(
         )
 
     png_dir = os.path.join(data_dir, "rendered_pngs")
-
-    # Trust the index: it's written alongside the PNGs and only contains
-    # entries whose materialization succeeded. Avoids N FUSE stats.
     all_entries: list[dict] = []
 
     with open(index_path, "r") as f:
@@ -188,7 +160,6 @@ def _load_pages(
     else:
         sampled = all_entries
 
-    # Build questions and labels
     questions: list[dict] = []
     labels: list[dict] = []
     for entry in sampled:
@@ -207,11 +178,6 @@ def _load_pages(
     return questions, labels
 
 
-# ---------------------------------------------------------------------------
-# SGL function for VLM OCR (same as benchmarker/utils.py create_image_sgl_function)
-# ---------------------------------------------------------------------------
-
-
 def _create_ocr_sgl_function(max_tokens: int):
     @sgl.function
     def ocr_page(s, image_path, question):
@@ -221,13 +187,8 @@ def _create_ocr_sgl_function(max_tokens: int):
     return ocr_page
 
 
-# ---------------------------------------------------------------------------
-# Metrics
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
-class SweepMetrics:
+class BenchMetrics:
     latency_s: float
     num_samples: int
     output_tokens: int
@@ -265,105 +226,9 @@ def _extract_metrics_from_states(
     return output_tokens, spec_verify_ct_sum, accept_length
 
 
-# ---------------------------------------------------------------------------
-# Text similarity metrics (pure Python, no external deps)
-# Inlined from benchmarker/olmocrmix.py to avoid triggering its import chain.
-# ---------------------------------------------------------------------------
-
-
-def _normalize_text(text: str) -> str:
-    import unicodedata
-
-    text = unicodedata.normalize("NFC", text)
-    return " ".join(text.split())
-
-
-def _levenshtein(s1: str, s2: str) -> int:
-    if len(s1) < len(s2):
-        return _levenshtein(s2, s1)
-    if len(s2) == 0:
-        return len(s1)
-    prev_row = list(range(len(s2) + 1))
-    for i, c1 in enumerate(s1):
-        curr_row = [i + 1]
-        for j, c2 in enumerate(s2):
-            cost = 0 if c1 == c2 else 1
-            curr_row.append(
-                min(curr_row[j] + 1, prev_row[j + 1] + 1, prev_row[j] + cost)
-            )
-        prev_row = curr_row
-    return prev_row[-1]
-
-
-def _levenshtein_words(ref_words: list[str], hyp_words: list[str]) -> int:
-    if len(ref_words) < len(hyp_words):
-        return _levenshtein_words(hyp_words, ref_words)
-    if len(hyp_words) == 0:
-        return len(ref_words)
-    prev_row = list(range(len(hyp_words) + 1))
-    for i, w1 in enumerate(ref_words):
-        curr_row = [i + 1]
-        for j, w2 in enumerate(hyp_words):
-            cost = 0 if w1 == w2 else 1
-            curr_row.append(
-                min(curr_row[j] + 1, prev_row[j + 1] + 1, prev_row[j] + cost)
-            )
-        prev_row = curr_row
-    return prev_row[-1]
-
-
-def _cer(reference: str, hypothesis: str) -> float:
-    ref = _normalize_text(reference)
-    hyp = _normalize_text(hypothesis)
-    if not ref:
-        return 0.0 if not hyp else 1.0
-    return _levenshtein(ref, hyp) / len(ref)
-
-
-def _wer(reference: str, hypothesis: str) -> float:
-    ref_words = _normalize_text(reference).split()
-    hyp_words = _normalize_text(hypothesis).split()
-    if not ref_words:
-        return 0.0 if not hyp_words else 1.0
-    return _levenshtein_words(ref_words, hyp_words) / len(ref_words)
-
-
-def _ngrams(tokens: list[str], n: int):
-    from collections import Counter
-
-    return Counter(tuple(tokens[i : i + n]) for i in range(len(tokens) - n + 1))
-
-
-def _bleu4(reference: str, hypothesis: str) -> float:
-    import math
-
-    ref_tokens = _normalize_text(reference).split()
-    hyp_tokens = _normalize_text(hypothesis).split()
-    if not ref_tokens or not hyp_tokens:
-        return 0.0
-    bp = min(1.0, math.exp(1.0 - len(ref_tokens) / len(hyp_tokens)))
-    log_precisions = 0.0
-    for n in range(1, 5):
-        ref_ng = _ngrams(ref_tokens, n)
-        hyp_ng = _ngrams(hyp_tokens, n)
-        clipped = sum(min(hyp_ng[ng], ref_ng[ng]) for ng in hyp_ng)
-        total = max(sum(hyp_ng.values()), 1)
-        precision = clipped / total
-        if precision == 0:
-            return 0.0
-        log_precisions += math.log(precision) / 4.0
-    return bp * math.exp(log_precisions)
-
-
-# ---------------------------------------------------------------------------
-# Optional CER/WER/BLEU evaluation
-# ---------------------------------------------------------------------------
-
-
 def _compute_eval_metrics(
     states, labels: list[dict], eval_enabled: bool
 ) -> tuple[Optional[float], Optional[float], Optional[float]]:
-    """Compute CER/WER/BLEU if --eval is set. Returns (cer, wer, bleu4) or (None, None, None)."""
     if not eval_enabled:
         return None, None, None
 
@@ -377,11 +242,6 @@ def _compute_eval_metrics(
 
     n = max(len(cers), 1)
     return sum(cers) / n, sum(wers) / n, sum(bleus) / n
-
-
-# ---------------------------------------------------------------------------
-# Sample saving for manual consistency checking
-# ---------------------------------------------------------------------------
 
 
 def _save_samples(
@@ -401,7 +261,6 @@ def _save_samples(
 
     n = min(num_samples, len(states))
     with open(path, "w") as f:
-        # Meta header
         f.write(
             json.dumps({"_meta": True, "config": config_label, "timestamp": timestamp})
             + "\n"
@@ -430,22 +289,9 @@ def _save_samples(
     print(f"  Saved {n} consistency samples to {path}")
 
 
-# ---------------------------------------------------------------------------
-# Server management
-# ---------------------------------------------------------------------------
-
-
 def _flush_cache(base_url: str) -> None:
-    try:
-        resp = requests.get(base_url + "/flush_cache", timeout=60)
-        resp.raise_for_status()
-    except Exception:
-        # Some SGLang versions use POST
-        try:
-            resp = requests.post(base_url + "/flush_cache", timeout=60)
-            resp.raise_for_status()
-        except Exception:
-            pass
+    resp = requests.get(base_url + "/flush_cache", timeout=60)
+    resp.raise_for_status()
 
 
 def _build_common_server_args(
@@ -498,11 +344,6 @@ def _config_label(steps: int, topk: int, num_draft_tokens: int) -> str:
     return f"eagle3(s={steps},k={topk},d={num_draft_tokens})"
 
 
-# ---------------------------------------------------------------------------
-# Run a single (backend, tp, config) across all concurrencies
-# ---------------------------------------------------------------------------
-
-
 def _run_config_for_backend_tp(
     *,
     mode_label: str,
@@ -515,7 +356,7 @@ def _run_config_for_backend_tp(
     labels: list[dict],
     concurrencies: list[int],
     args: argparse.Namespace,
-) -> dict[int, SweepMetrics]:
+) -> dict[int, BenchMetrics]:
     print(f"\n=== {mode_label} ===")
     server_start_timeout_s = int(max(DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH, args.timeout_s))
     proc = popen_launch_server(
@@ -530,11 +371,9 @@ def _run_config_for_backend_tp(
         },
     )
     try:
-        # Connect SGLang runtime
         backend = sgl.RuntimeEndpoint(base_url)
         sgl.set_default_backend(backend)
 
-        # Quick smoke test
         @sgl.function
         def _smoke(s):
             s += sgl.user("Hello")
@@ -542,15 +381,14 @@ def _run_config_for_backend_tp(
 
         _smoke.run()
 
-        metrics_by_conc: dict[int, SweepMetrics] = {}
+        metrics_by_conc: dict[int, BenchMetrics] = {}
         for conc in concurrencies:
             _flush_cache(base_url)
 
-            # Warmup: run first `conc` questions, excluded from metrics
             warmup_n = min(conc, len(questions))
             if warmup_n > 0 and len(questions) > warmup_n:
                 print(
-                    f"  [warmup] running {warmup_n} warmup samples (excluded from metrics)"
+                    f"[warmup] run 1 warmup batch (size={warmup_n}) after /flush_cache; excluded from metrics."
                 )
                 sgl_function.run_batch(
                     questions[:warmup_n],
@@ -560,7 +398,6 @@ def _run_config_for_backend_tp(
                     progress_bar=False,
                 )
 
-            # Timed run
             measure_questions = (
                 questions[warmup_n:] if len(questions) > warmup_n else questions
             )
@@ -581,10 +418,9 @@ def _run_config_for_backend_tp(
             )
             toks_per_s = output_tokens / max(latency, 1e-6)
 
-            # Optional eval
             cer, wer, bleu4 = _compute_eval_metrics(states, measure_labels, args.eval)
 
-            metrics = SweepMetrics(
+            metrics = BenchMetrics(
                 latency_s=float(latency),
                 num_samples=len(measure_questions),
                 output_tokens=int(output_tokens),
@@ -598,7 +434,7 @@ def _run_config_for_backend_tp(
             metrics_by_conc[conc] = metrics
 
             line = (
-                f"  [{mode_label}] conc={conc:>2} n={metrics.num_samples:<4} "
+                f"[{mode_label}] conc={conc:>2} n={metrics.num_samples:<4} "
                 f"toks/s={toks_per_s:,.1f} "
                 f"latency={latency:.1f}s "
                 f"accept_len={accept_length:.3f}"
@@ -609,7 +445,6 @@ def _run_config_for_backend_tp(
                 line += f" CER={cer * 100:.1f}%"
             print(line)
 
-            # Save consistency samples (from the measured run)
             _save_samples(
                 states,
                 measure_questions,
@@ -626,11 +461,6 @@ def _run_config_for_backend_tp(
             proc.wait(timeout=30)
         except Exception:
             pass
-
-
-# ---------------------------------------------------------------------------
-# Table formatting (adapted from bench_dflash_gsm8k_sweep.py)
-# ---------------------------------------------------------------------------
 
 
 def _format_table(
@@ -663,7 +493,7 @@ def _format_table(
 
 def _collect_metric(
     *,
-    results: dict[tuple[str, int, int, str], SweepMetrics],
+    results: dict[tuple[str, int, int, str], BenchMetrics],
     backend: str,
     tp_sizes: list[int],
     concurrencies: list[int],
@@ -691,7 +521,7 @@ def _compute_speedup(
 
 def _print_kv_lines(items: list[tuple[str, object]]) -> None:
     for key, value in items:
-        print(f"  {key}={value}")
+        print(f"{key}={value}")
 
 
 def _print_summary(
@@ -702,11 +532,9 @@ def _print_summary(
     concurrencies: list[int],
     device_sm: int,
     config_labels: list[str],
-    results: dict[tuple[str, int, int, str], SweepMetrics],
+    results: dict[tuple[str, int, int, str], BenchMetrics],
 ) -> None:
-    print("\n" + "=" * 60)
-    print("Eagle3 olmOCR-mix Sweep Summary")
-    print("=" * 60)
+    print("\n=== Eagle3 olmOCR-mix Sweep Summary ===")
     _print_kv_lines(
         [
             ("target_model", args.target_model),
@@ -724,7 +552,6 @@ def _print_summary(
         ]
     )
 
-    # Build section definitions: (title, config_label, field, fmt)
     section_fields: list[tuple[str, str, str, str]] = []
     for cl in config_labels:
         section_fields.append((f"{cl} output tok/s", cl, "output_toks_per_s", ",.1f"))
@@ -735,9 +562,8 @@ def _print_summary(
             section_fields.append((f"{cl} CER", cl, "cer", ".4f"))
 
     for backend in attention_backends:
-        print(f"\n--- Backend: {backend} ---")
+        print(f"\n=== Backend: {backend} ===")
 
-        # Collect all metric maps
         metrics_map: dict[tuple[str, str], dict[tuple[int, int], Optional[float]]] = {}
         for _, cl, field, _ in section_fields:
             metrics_map[(cl, field)] = _collect_metric(
@@ -749,9 +575,8 @@ def _print_summary(
                 field=field,
             )
 
-        # Print throughput tables
         for title, cl, field, fmt in section_fields:
-            print(f"\n  {title}")
+            print(f"\n{title}")
             print(
                 _format_table(
                     tp_sizes=tp_sizes,
@@ -761,7 +586,6 @@ def _print_summary(
                 )
             )
 
-        # Speedup tables (each Eagle3 config vs baseline)
         baseline_tps = metrics_map.get(("baseline", "output_toks_per_s"))
         if baseline_tps is not None:
             for cl in config_labels:
@@ -770,7 +594,7 @@ def _print_summary(
                 eagle3_tps = metrics_map.get((cl, "output_toks_per_s"))
                 if eagle3_tps is None:
                     continue
-                print(f"\n  Speedup ({cl} / baseline)")
+                print(f"\nSpeedup ({cl} / baseline)")
                 print(
                     _format_table(
                         tp_sizes=tp_sizes,
@@ -781,15 +605,8 @@ def _print_summary(
                 )
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Eagle3 olmOCR-mix sweep benchmark.")
-
-    # Model
     parser.add_argument(
         "--target-model",
         default="Qwen/Qwen2.5-VL-7B-Instruct",
@@ -799,8 +616,6 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Path to Eagle3 draft model checkpoint (required for non-baseline configs).",
     )
-
-    # Data
     parser.add_argument("--data-dir", default=None)
     parser.add_argument(
         "--split",
@@ -813,8 +628,6 @@ def parse_args() -> argparse.Namespace:
         default=200,
         help="Maximum number of pages to load from the split.",
     )
-
-    # Sweep dimensions
     parser.add_argument("--tp-sizes", default="1,2,4,8")
     parser.add_argument("--concurrencies", default="1,4,8,16")
     parser.add_argument(
@@ -837,8 +650,6 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip baseline (steps=0) configs.",
     )
-
-    # Server
     parser.add_argument("--max-new-tokens", type=int, default=8192)
     parser.add_argument("--mem-fraction-static", type=float, default=0.80)
     parser.add_argument("--dtype", default="bfloat16")
@@ -848,25 +659,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--disable-radix-cache", action="store_true")
     parser.add_argument("--page-size", type=int, default=None)
     parser.add_argument("--server-extra-args", action="append", default=[])
-
-    # Evaluation
     parser.add_argument(
         "--eval",
         action="store_true",
         help="Compute CER/WER/BLEU against ground truth natural_text.",
     )
-
-    # Output
     parser.add_argument("--save-samples", type=int, default=10)
     parser.add_argument("--output-dir", default="./results")
     parser.add_argument("--name", default=None)
 
     return parser.parse_args()
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -889,7 +691,6 @@ def main() -> None:
     if not concurrencies:
         raise RuntimeError("No concurrencies specified.")
 
-    # Parse Eagle3 config tuples: steps,topk,num_draft_tokens
     configs: list[tuple[int, int, int]] = []
     for cfg_str in args.config_list:
         parts = [int(x) for x in cfg_str.split(",") if x.strip()]
@@ -922,17 +723,15 @@ def main() -> None:
         attention_backends, device_sm=device_sm
     )
 
-    # Load data
     data_dir = _resolve_data_dir(args.data_dir)
     questions, labels = _load_pages(data_dir, args.split, args.num_samples)
 
-    # Create SGL function
     sgl_function = _create_ocr_sgl_function(max_tokens=int(args.max_new_tokens))
 
-    # Results indexed by (backend, tp, concurrency, config_label)
-    results: dict[tuple[str, int, int, str], SweepMetrics] = {}
-    # Baseline is backend-agnostic; cache by tp and reuse across backends
-    baseline_cache_by_tp: dict[int, dict[int, SweepMetrics]] = {}
+    # Results indexed by (backend, tp, concurrency, config_label).
+    results: dict[tuple[str, int, int, str], BenchMetrics] = {}
+    # Baseline metrics are backend-agnostic; run once per TP and reuse.
+    baseline_cache_by_tp: dict[int, dict[int, BenchMetrics]] = {}
 
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -944,11 +743,9 @@ def main() -> None:
                 cl = config_labels[cfg_idx]
                 is_baseline = steps == 0
 
-                # Reuse cached baseline across backends
                 if is_baseline and backend_idx > 0 and tp in baseline_cache_by_tp:
                     mode_metrics = baseline_cache_by_tp[tp]
                 else:
-                    # Build full server args
                     full_server_args = list(common_server_args)
                     if not is_baseline:
                         full_server_args += _build_eagle3_args(
@@ -977,7 +774,6 @@ def main() -> None:
                 for conc, metrics in mode_metrics.items():
                     results[(backend, tp, conc, cl)] = metrics
 
-    # Print summary
     _print_summary(
         args=args,
         attention_backends=attention_backends,
@@ -988,7 +784,6 @@ def main() -> None:
         results=results,
     )
 
-    # Save full results to JSON
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     result_file = os.path.join(
         args.output_dir,

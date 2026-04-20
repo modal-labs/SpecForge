@@ -283,8 +283,6 @@ def build_target_model(
         else:
             if args.target_model_backend == "sglang":
                 target_model_kwargs = SGLangBackendArgs.from_args(args).to_kwargs()
-                # If --is-vlm is set, ensure multimodal is explicitly enabled
-                # in the SGLang backend (don't rely on auto-detection).
                 if args.is_vlm and target_model_kwargs.get("enable_multimodal") is None:
                     target_model_kwargs["enable_multimodal"] = True
             else:

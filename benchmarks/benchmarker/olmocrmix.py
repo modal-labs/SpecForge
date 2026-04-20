@@ -1,13 +1,5 @@
-"""
-olmOCR-mix benchmark evaluation for SpecForge.
-
-Evaluates OCR quality on the olmOCR-mix test split using text similarity
-metrics (CER, WER, BLEU-4) against ground truth natural_text.
-
-Unlike olmocrbench (structured test cases from olmOCR-bench), this benchmarker
-uses the large-scale olmOCR-mix dataset split into train/test and compares
-raw model OCR output to ground truth markdown.
-"""
+"""olmOCR-mix benchmark: OCR quality on the test split via CER/WER/BLEU-4
+against ground-truth natural_text."""
 
 import json
 import math
@@ -27,11 +19,6 @@ _OCR_PROMPT = (
     "expressions, use LaTeX notation with \\( and \\) for inline equations and "
     "\\[ and \\] for display equations. Convert any tables into Markdown format."
 )
-
-
-# ---------------------------------------------------------------------------
-# Text similarity metrics (pure Python, no external dependencies)
-# ---------------------------------------------------------------------------
 
 
 def _normalize_text(text: str) -> str:
@@ -136,11 +123,6 @@ def _bleu4(reference: str, hypothesis: str) -> float:
     return bp * math.exp(log_precisions)
 
 
-# ---------------------------------------------------------------------------
-# Data directory resolution
-# ---------------------------------------------------------------------------
-
-
 def _resolve_data_dir() -> str:
     env_dir = os.environ.get("OLMOCR_MIX_DIR")
     if env_dir and os.path.isdir(env_dir):
@@ -162,11 +144,6 @@ def _resolve_data_dir() -> str:
         "at ./data/olmocr-mix/. Download with:\n"
         "  modal run modal_download_olmocrmix.py --step all"
     )
-
-
-# ---------------------------------------------------------------------------
-# Benchmarker
-# ---------------------------------------------------------------------------
 
 
 @BENCHMARKS.register("olmocrmix")
@@ -230,7 +207,7 @@ class OlmOCRMixBenchmarker(Benchmarker):
 
         if not entries:
             raise ValueError(
-                f"No test entries found in {index_path} " f"(subset={self.subset})"
+                f"No test entries found in {index_path} (subset={self.subset})"
             )
 
         # Truncate if num_samples set
