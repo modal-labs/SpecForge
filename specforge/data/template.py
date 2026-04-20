@@ -324,3 +324,20 @@ TEMPLATE_REGISTRY.register(
         enable_thinking=True,
     ),
 )
+
+
+TEMPLATE_REGISTRY.register(
+    name="qwen3.5-instruct",
+    template=ChatTemplate(
+        # Qwen3.5's Jinja injects <think>\n\n</think>\n\n before the last
+        # assistant turn at training render time (via the loop.index0 >
+        # last_query_index branch, even for enable_thinking=False), and the
+        # same sequence prefixes the inference generation prompt. Include it
+        # in the header so the loss mask excludes the scaffolding tokens and
+        # training-sequence context exactly matches inference-prompt context.
+        assistant_header="<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        user_header="<|im_start|>user\n",
+        system_prompt="You are a helpful assistant.",
+        end_of_turn_token="<|im_end|>\n",
+    ),
+)

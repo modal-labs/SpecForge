@@ -445,7 +445,7 @@ def build_eagle3_dataset(
     # adjust batch size based on dataset type
     if is_vlm:
         batch_size = (
-            200  # reduce batch size for VLM datasets to avoid PyArrow offset overflow
+            100  # reduce batch size for VLM datasets to avoid PyArrow offset overflow
         )
     else:
         batch_size = 1000  # default for conversations
