@@ -130,7 +130,6 @@ def initialize_model_parallel(
         ),
         group_name="tp",
         pynccl_use_current_stream=duplicate_tp_group,
-        torch_compile=torch_compile,
     )
 
     if duplicate_tp_group:
@@ -149,7 +148,6 @@ def initialize_model_parallel(
             ),
             group_name="pdmux_prefill_tp",
             pynccl_use_current_stream=True,
-            torch_compile=torch_compile,
         )
         parallel_state._TP.pynccl_comm.disabled = False
         parallel_state._PDMUX_PREFILL_TP_GROUP.pynccl_comm.disabled = False
@@ -285,7 +283,10 @@ def initialize_dp_attention(
         use_npu_communicator=False,
         group_name="attention_tp",
     )
-    # print(f"{parallel_state._ATTN_TP_GROUP=}")
+    # This checkout reads the attention TP group from distributed.parallel_state.
+    # For the TP=1 export path, the attention TP group is just the tensor-parallel group.
+    if parallel_state._ATTN_TP is None:
+        parallel_state._ATTN_TP = tp_group
 
     _DpGatheredBufferWrapper.set_metadata(
         hidden_size=model_config.hidden_size,

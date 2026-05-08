@@ -234,6 +234,16 @@ class LogSoftmaxLoss(torch.autograd.Function):
         return logits, None, None, None, None
 
 
+def compute_log_softmax_loss(
+    logits: torch.Tensor, target: torch.Tensor, position_mask: torch.Tensor
+) -> torch.Tensor:
+    """Use the fused Triton loss when the vocab fits; otherwise fall back to PyTorch."""
+    vocab_size = logits.shape[-1]
+    if vocab_size > 65536:
+        return _compute_loss(logits, target, position_mask)
+    return LogSoftmaxLoss.apply(logits, target, position_mask)
+
+
 if __name__ == "__main__":
     device = "cuda"
     B, T, V = 1, 1024, 16000

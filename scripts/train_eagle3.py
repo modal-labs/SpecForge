@@ -210,8 +210,9 @@ def parse_args() -> Tuple[ArgumentParser, Namespace]:
     model_group.add_argument(
         "--embedding-key",
         type=str,
-        default="model.embed_tokens.weight",
-        help="The key of the embedding weight to load from the target model",
+        default="auto",
+        help="The key of the embedding weight to load from the target model. "
+        "Use 'auto' to infer the correct key for wrapped multimodal checkpoints like VibeVoice.",
     )
     model_group.add_argument(
         "--lm-head-key",
@@ -640,6 +641,72 @@ def build_dataloaders(
        - Can cause NCCL timeouts for large datasets
     """
     from datasets import load_from_disk
+
+    # Fastest offline path: when hidden states are already exported and the draft
+    # uses the full target vocab, we can skip JSON preprocessing entirely and use
+    # an identity vocab mapping.
+    if (
+        args.train_hidden_states_path is not None
+        and draft_model_config.draft_vocab_size == draft_model_config.vocab_size
+    ):
+        print_on_rank0(
+            "[OFFLINE FAST PATH] Using exported hidden states directly with full-vocab identity mapping"
+        )
+        vocab_mapping_dir = os.path.join(args.cache_dir, "vocab_mapping")
+        os.makedirs(vocab_mapping_dir, exist_ok=True)
+        vocab_mapping_path = os.path.join(vocab_mapping_dir, "full_vocab_identity.pt")
+        if not os.path.exists(vocab_mapping_path):
+            vocab_mapping = {
+                "d2t": torch.zeros(
+                    draft_model_config.draft_vocab_size, dtype=torch.int64
+                ),
+                "t2d": torch.ones(
+                    draft_model_config.vocab_size, dtype=torch.bool
+                ),
+            }
+            torch.save(vocab_mapping, vocab_mapping_path)
+            print_on_rank0(
+                f"[OFFLINE FAST PATH] Saved identity vocab mapping to {vocab_mapping_path}"
+            )
+
+        train_eagle3_dataset = build_offline_eagle3_dataset(
+            args.train_hidden_states_path,
+            args.max_length,
+        )
+        train_dataloader = prepare_dp_dataloaders(
+            train_eagle3_dataset,
+            args.target_batch_size,
+            num_workers=4,
+            shuffle=True,
+            process_group=get_dp_group(),
+            is_vlm=args.is_vlm,
+            seed=args.seed,
+            max_length=args.max_length,
+        )
+
+        if args.eval_hidden_states_path is not None:
+            eval_eagle3_dataset = build_offline_eagle3_dataset(
+                args.eval_hidden_states_path,
+                args.max_length,
+            )
+            eval_dataloader = prepare_dp_dataloaders(
+                eval_eagle3_dataset,
+                args.target_batch_size,
+                num_workers=4,
+                shuffle=False,
+                process_group=get_dp_group(),
+                is_vlm=args.is_vlm,
+                seed=args.seed,
+                max_length=args.max_length,
+            )
+        else:
+            eval_dataloader = None
+
+        return (
+            train_dataloader,
+            vocab_mapping_path,
+            eval_dataloader,
+        )
 
     tokenizer = AutoTokenizer.from_pretrained(args.target_model_path)
 

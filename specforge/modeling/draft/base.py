@@ -116,7 +116,7 @@ class Eagle3DraftModel(PreTrainedModel, ABC):
 
     @torch.no_grad()
     def load_embedding(
-        self, model_path: str, embedding_key: str = "model.embed_tokens.weight"
+        self, model_path: str, embedding_key: str = "auto"
     ) -> None:
         """
         Load the embedding of the draft model.
@@ -125,6 +125,26 @@ class Eagle3DraftModel(PreTrainedModel, ABC):
             model_path (str): Path to the target model. Can be either a Hugging Face
             repository ID or a local directory path containing the model files.
         """
+        candidate_keys = [
+            embedding_key,
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+            "language_model.embed_tokens.weight",
+            "embed_tokens.weight",
+        ]
+        candidate_keys = [
+            key for i, key in enumerate(candidate_keys) if key is not None and key != "auto" and key not in candidate_keys[:i]
+        ]
+
+        def resolve_embedding_key(weight_keys) -> str:
+            for key in candidate_keys:
+                if key in weight_keys:
+                    return key
+            raise KeyError(
+                f"Could not resolve embedding key. Tried {candidate_keys}, "
+                f"available keys include {list(weight_keys)[:20]}"
+            )
+
         if os.path.exists(model_path):
             # model_path is a local directory
             # check if there is file ending with index.json
@@ -136,13 +156,15 @@ class Eagle3DraftModel(PreTrainedModel, ABC):
                 safetensors_path = os.path.join(model_path, "model.safetensors")
                 if os.path.exists(safetensors_path):
                     with safe_open(safetensors_path, framework="pt") as f:
-                        self.embed_tokens.weight.copy_(f.get_tensor(embedding_key))
+                        resolved_key = resolve_embedding_key(f.keys())
+                        self.embed_tokens.weight.copy_(f.get_tensor(resolved_key))
                     return
 
                 pytorch_model_path = os.path.join(model_path, "pytorch_model.bin")
                 if os.path.exists(pytorch_model_path):
                     state_dict = torch.load(pytorch_model_path, map_location="cpu")
-                    self.embed_tokens.weight.copy_(state_dict[embedding_key])
+                    resolved_key = resolve_embedding_key(state_dict.keys())
+                    self.embed_tokens.weight.copy_(state_dict[resolved_key])
                     return
 
                 raise FileNotFoundError(
@@ -156,16 +178,17 @@ class Eagle3DraftModel(PreTrainedModel, ABC):
 
             with open(index_json_path, "r") as f:
                 index_json = json.load(f)
-            ckpt_file = index_json["weight_map"][embedding_key]
+            resolved_key = resolve_embedding_key(index_json["weight_map"].keys())
+            ckpt_file = index_json["weight_map"][resolved_key]
 
             if ckpt_file.endswith(".safetensors"):
                 with safe_open(
                     os.path.join(model_path, ckpt_file), framework="pt"
                 ) as f:
-                    emb_tokens = f.get_tensor(embedding_key)
+                    emb_tokens = f.get_tensor(resolved_key)
             else:
                 state_dict = torch.load(os.path.join(model_path, ckpt_file))
-                emb_tokens = state_dict[embedding_key]
+                emb_tokens = state_dict[resolved_key]
             self.embed_tokens.weight.copy_(emb_tokens)
         else:
             # this is the case where model_path is a huggingface repository

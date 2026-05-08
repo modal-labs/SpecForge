@@ -16,7 +16,23 @@ class TargetHead(nn.Module):
     def __init__(self, model_path):
         super().__init__()
         self.config = AutoConfig.from_pretrained(model_path)
-        self.fc = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
+        lm_config = self._resolve_lm_config(self.config)
+        self.fc = nn.Linear(lm_config.hidden_size, lm_config.vocab_size, bias=False)
+
+    @staticmethod
+    def _resolve_lm_config(config):
+        if hasattr(config, "hidden_size") and hasattr(config, "vocab_size"):
+            return config
+        for attr in ("decoder_config", "text_config", "language_config"):
+            nested = getattr(config, attr, None)
+            if nested is not None and hasattr(nested, "hidden_size") and hasattr(
+                nested, "vocab_size"
+            ):
+                return nested
+        raise AttributeError(
+            f"Could not resolve LM config from {type(config).__name__}; "
+            "expected hidden_size and vocab_size on the top-level config or a nested decoder/text config"
+        )
 
     @classmethod
     def from_pretrained(

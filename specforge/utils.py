@@ -246,9 +246,17 @@ def generate_draft_model_config(
     with open(template_config_path, "r") as f:
         draft_config = json.load(f)
 
-    # Adjust architecture config based on target model type
-    if hasattr(target_config, "model_type"):
-        # Default to llama architecture
+    # VibeVoice wraps a text decoder config at target_config.decoder_config.
+    # Draft configs should mirror the served decoder geometry, not the audio wrapper.
+    base_target_config = target_config
+    if getattr(target_config, "model_type", None) == "vibevoice":
+        decoder_config = getattr(target_config, "decoder_config", None)
+        if decoder_config is not None:
+            base_target_config = decoder_config
+
+    # Adjust architecture config based on target model type.
+    if hasattr(base_target_config, "model_type"):
+        # Default to llama architecture for EAGLE3 draft configs.
         draft_config["model_type"] = "llama"
 
     # Align key parameters
@@ -268,15 +276,16 @@ def generate_draft_model_config(
 
     # Copy parameters from target model to draft config
     for target_param, draft_param in param_mappings.items():
-        if hasattr(target_config, target_param):
-            value = getattr(target_config, target_param)
+        if hasattr(base_target_config, target_param):
+            value = getattr(base_target_config, target_param)
             # Special handling for torch_dtype to make it JSON serializable
             if target_param == "torch_dtype" and isinstance(value, torch.dtype):
                 value = str(value).replace("torch.", "")
             draft_config[draft_param] = value
 
     # Special handling for some parameters
-    # Ensure num_hidden_layers is always 1 (EAGLE3 feature)
+    # Default to 1 layer for EAGLE3. Callers may override after this returns
+    # (e.g. create_vibevoice_eagle3_draft_config.py --num-hidden-layers).
     draft_config["num_hidden_layers"] = 1
 
     # Keep some fixed draft model specific parameters

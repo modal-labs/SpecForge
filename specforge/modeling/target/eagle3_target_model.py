@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from sglang.srt.configs.model_config import ModelConfig
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import MultimodalInputs, Req, ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.radix_cache import RadixCache
@@ -65,6 +65,7 @@ class Eagle3TargetModel(ABC):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        multimodal_inputs: Optional[List[Optional[MultimodalInputs]]] = None,
     ) -> Eagle3TargetOutput:
         """
         Generate the eagle3 data from the target model.
@@ -162,12 +163,17 @@ class HFEagle3TargetModel(Eagle3TargetModel):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        multimodal_inputs: Optional[List[Optional[MultimodalInputs]]] = None,
     ) -> Eagle3TargetOutput:
         """
         Optimized HF backend:
         Instead of returning all hidden states (memory heavy), we use forward hooks
         to capture only the specific layers required by Eagle3.
         """
+        if multimodal_inputs is not None:
+            raise NotImplementedError(
+                "HF Eagle3 target backend does not support multimodal_inputs."
+            )
         captured_states = {}
         handles = []
 
@@ -332,7 +338,14 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
         model_worker_batch = batch.get_model_worker_batch()
         forward_batch = ForwardBatch.init_new(model_worker_batch, self.model_runner)
         forward_batch.capture_hidden_mode = CaptureHiddenMode.FULL
-        eagle3_output, _ = self.model_runner.forward(forward_batch)
+        forward_ret = self.model_runner.forward(forward_batch)
+        if isinstance(forward_ret, tuple):
+            runner_output = forward_ret[0]
+        else:
+            runner_output = forward_ret
+
+        # Newer SGLang wraps logits / aux hidden states inside ModelRunnerOutput.
+        eagle3_output = getattr(runner_output, "logits_output", runner_output)
 
         aux_hidden_states_list = None
         input_lens = [len(req.origin_input_ids) for req in reqs]
@@ -361,6 +374,20 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
         self.model_runner.token_to_kv_pool_allocator.clear()
         return logits, aux_hidden_states_list, last_hidden_states
 
+    def _coerce_multimodal_input(
+        self, mm_input: Optional[MultimodalInputs | dict]
+    ) -> Optional[MultimodalInputs]:
+        if mm_input is None:
+            return None
+        if isinstance(mm_input, MultimodalInputs):
+            return mm_input
+        if isinstance(mm_input, dict):
+            return MultimodalInputs.from_dict(mm_input)
+        raise TypeError(
+            f"Unsupported multimodal input type: {type(mm_input)!r}. "
+            "Expected MultimodalInputs, dict, or None."
+        )
+
     def _maybe_prepare_mlp_sync_batch(self, batch: ScheduleBatch):
         if require_mlp_sync(self.model_runner.server_args):
             Scheduler.prepare_mlp_sync_batch_raw(
@@ -384,6 +411,7 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        multimodal_inputs: Optional[List[Optional[MultimodalInputs | dict]]] = None,
         return_last_hidden_states: bool = False,
         return_logits: bool = True,
     ):
@@ -394,6 +422,13 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
             input_ids = torch.split(input_ids, 1, dim=0)
             attention_mask = torch.split(attention_mask, 1, dim=0)
             loss_mask = torch.split(loss_mask, 1, dim=0)
+
+        if multimodal_inputs is None:
+            multimodal_inputs = [None] * len(input_ids)
+        elif len(multimodal_inputs) != len(input_ids):
+            raise ValueError(
+                "multimodal_inputs must have the same batch size as input_ids."
+            )
 
         for idx, (input_id_, attention_mask_, loss_mask_) in enumerate(
             zip(
@@ -408,10 +443,31 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
                 origin_input_ids=input_id_.view(-1).tolist(),
                 sampling_params=sampling_params,
             )
+            req.multimodal_inputs = self._coerce_multimodal_input(
+                multimodal_inputs[idx]
+            )
+            if req.multimodal_inputs is not None and hasattr(
+                self.model_runner.model, "pad_input_ids"
+            ):
+                req.origin_input_ids = self.model_runner.model.pad_input_ids(
+                    req.origin_input_ids,
+                    req.multimodal_inputs,
+                )
             req.fill_ids = req.origin_input_ids
             req.extend_input_len = len(req.fill_ids) - len(req.prefix_indices)
             req.logprob_start_len = len(req.origin_input_ids) - 1
-            data_cache.append([input_id_, attention_mask_, loss_mask_])
+            data_cache.append(
+                [
+                    torch.tensor(
+                        req.origin_input_ids,
+                        dtype=input_id_.dtype,
+                        device=input_id_.device,
+                    ).unsqueeze(0),
+                    attention_mask_,
+                    loss_mask_,
+                    req.multimodal_inputs,
+                ]
+            )
             reqs.append(req)
 
         logits_list, aux_hidden_states_list, last_hidden_states_list = self._extend(
@@ -429,6 +485,7 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        multimodal_inputs: Optional[List[Optional[MultimodalInputs | dict]]] = None,
     ) -> Eagle3TargetOutput:
         """
         return:
@@ -444,6 +501,7 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
                 input_ids,
                 attention_mask,
                 loss_mask,
+                multimodal_inputs=multimodal_inputs,
                 return_last_hidden_states=False,
                 return_logits=True,
             )
@@ -535,7 +593,12 @@ class CustomEagle3TargetModel(Eagle3TargetModel):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        multimodal_inputs: Optional[List[Optional[MultimodalInputs]]] = None,
     ) -> Eagle3TargetOutput:
+        if multimodal_inputs is not None:
+            raise NotImplementedError(
+                "Custom Eagle3 target backend does not support multimodal_inputs."
+            )
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,

@@ -421,7 +421,7 @@ def build_eagle3_dataset(
 # modified from https://github.com/NickL77/BaldEagle/blob/master/train/modules/data/data.py
 def list_local_files(path, suffixes=[".ckpt"]):
     datapaths = []
-    for root, directories, files in os.walk(path):
+    for root, directories, files in os.walk(path, followlinks=True):
         for file in files:
             file_path = os.path.join(root, file)
             datapaths.append(file_path)
@@ -444,8 +444,8 @@ class OfflineEagle3Dataset(torch.utils.data.Dataset):
         hidden_state = data["aux_hidden_state"].squeeze(0)[:max_len][None, :]
         target = data["hidden_state"].squeeze(0)[:max_len][None, :]
 
-        input_ids = data["input_ids"][:max_len][None, :]
-        loss_mask = data["loss_mask"][:max_len][None, :]
+        input_ids = data["input_ids"].squeeze(0)[:max_len][None, :]
+        loss_mask = data["loss_mask"].squeeze(0)[:max_len][None, :]
         loss_mask[0, -1] = 0
 
         new_data["attention_mask"] = torch.ones_like(loss_mask, dtype=torch.long)
