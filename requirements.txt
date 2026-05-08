@@ -12,6 +12,6 @@ psutil
 numpy
 accelerate
 pydantic
-sglang[all]==0.5.6
+sglang[all]==0.5.10rc0
 openai-harmony
 yunchang
